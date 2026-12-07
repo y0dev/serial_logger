@@ -26,6 +26,7 @@ sys.path.insert(0, str(HERE))
 import log_common as lc  # noqa: E402
 import main as serial_main  # noqa: E402
 import tcp_logger  # noqa: E402
+import themes  # noqa: E402
 from keyword_parser import KEYWORDS, KeywordParser  # noqa: E402
 
 
@@ -44,7 +45,7 @@ class FakeWriter:
     def stamp(self):
         return "00:00:00.000"
 
-    def write(self, ts, line, matched):
+    def write(self, ts, line, matched, received=False):
         self.records.append((ts, line, bool(matched)))
 
 
@@ -427,6 +428,208 @@ class RunGuardedTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class FontSizeTests(unittest.TestCase):
+    def parse(self, *argv):
+        ap = argparse.ArgumentParser()
+        lc.add_common_args(ap)
+        return ap.parse_args(list(argv))
+
+    def test_default_none(self):
+        self.assertIsNone(self.parse().font_size)
+
+    def test_valid_and_out_of_range(self):
+        self.assertEqual(self.parse("--font-size", "20").font_size, 20)
+        for bad in ("4", "73", "big"):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                self.parse("--font-size", bad)
+
+    def test_run_guarded_sets_and_restores(self):
+        with mock.patch.object(lc.CONSOLE_FONT, "set", return_value=None) as s, \
+                mock.patch.object(lc.CONSOLE_FONT, "restore") as r:
+            lc.run_guarded(lambda a: None, types.SimpleNamespace(font_size=18))
+        s.assert_called_once_with(18)
+        r.assert_called_once_with()
+
+    def test_run_guarded_restores_on_error(self):
+        def boom(a):
+            raise RuntimeError("x")
+        with mock.patch.object(lc.CONSOLE_FONT, "set", return_value=None), \
+                mock.patch.object(lc.CONSOLE_FONT, "restore") as r, \
+                self.assertRaises(RuntimeError):
+            lc.run_guarded(boom, types.SimpleNamespace(font_size=18))
+        r.assert_called_once_with()
+
+    def test_no_font_size_leaves_console_alone(self):
+        with mock.patch.object(lc.CONSOLE_FONT, "set") as s:
+            lc.run_guarded(lambda a: None, types.SimpleNamespace(font_size=None))
+        s.assert_not_called()
+
+    def test_windows_terminal_is_refused(self):
+        with mock.patch.dict(lc.os.environ, {"WT_SESSION": "1"}):
+            self.assertIn("Windows Terminal", lc.ConsoleFont().set(18))
+            self.assertIsNone(lc.ConsoleFont().current()[0])
+
+    def test_failed_font_size_prints_note(self):
+        with mock.patch.object(lc.CONSOLE_FONT, "set", return_value="nope"), \
+                mock.patch.object(lc.CONSOLE_FONT, "restore"), \
+                redirect_stderr(io.StringIO()) as err:
+            lc.run_guarded(lambda a: None, types.SimpleNamespace(font_size=18))
+        self.assertIn("--font-size ignored: nope", err.getvalue())
+
+
+class FakeFont:
+    def __init__(self, size=14, reason=None):
+        self.size, self.reason, self.sets = size, reason, []
+
+    def current(self):
+        return (None, self.reason) if self.reason else (self.size, None)
+
+    def set(self, size):
+        if self.reason:
+            return self.reason
+        self.sets.append(size)
+        self.size = size
+        return None
+
+
+class FontCommandTests(unittest.TestCase):
+    def cmd(self, arg, font):
+        with redirect_stdout(io.StringIO()) as out:
+            lc.handle_font_command(arg, font)
+        return out.getvalue()
+
+    def test_set_absolute(self):
+        f = FakeFont()
+        self.assertIn("20", self.cmd("20", f))
+        self.assertEqual(f.sets, [20])
+
+    def test_step_and_clamp(self):
+        f = FakeFont(14)
+        self.cmd("+", f)
+        self.cmd("-", f)
+        self.cmd("-", f)
+        self.assertEqual(f.sets, [16, 14, 12])
+        f = FakeFont(lc.FONT_SIZE_MAX)
+        self.cmd("+", f)
+        self.assertEqual(f.sets, [lc.FONT_SIZE_MAX])
+
+    def test_bare_shows_size(self):
+        f = FakeFont(14)
+        self.assertIn("14", self.cmd("", f))
+        self.assertEqual(f.sets, [])
+
+    def test_bad_value(self):
+        f = FakeFont()
+        self.assertIn("usage", self.cmd("huge", f))
+        self.assertIn("usage", self.cmd("200", f))
+        self.assertEqual(f.sets, [])
+
+    def test_unsupported_reports_reason(self):
+        f = FakeFont(reason="no console")
+        self.assertIn("no console", self.cmd("20", f))
+        self.assertIn("no console", self.cmd("+", f))
+
+    def test_reader_routes_font_command_and_never_sends_it(self):
+        fonts, wire, sent = [], [], []
+        r = lc.StdinReader(True, "lf", "/mark", lambda label: None, sent.append,
+                           commands={"/font": fonts.append})
+        r.set_target(wire.append)
+        with mock.patch.object(lc.sys, "stdin", io.StringIO("/font 20\n/font\n/fontx\n")):
+            r.run()
+        self.assertEqual(fonts, ["20", ""])
+        self.assertEqual(sent, ["/fontx"])
+
+    def test_font_cmd_arg(self):
+        ap = argparse.ArgumentParser()
+        lc.add_common_args(ap)
+        self.assertEqual(ap.parse_args([]).font_cmd, "/font")
+        self.assertEqual(ap.parse_args(["--font-cmd", ""]).font_cmd, "")
+
+
+class ResumeTests(unittest.TestCase):
+    def parse(self, *argv):
+        ap = argparse.ArgumentParser()
+        lc.add_common_args(ap)
+        return ap.parse_args(list(argv))
+
+    def test_args(self):
+        self.assertIsNone(self.parse().resume)
+        self.assertEqual(self.parse("--resume").resume, "")
+        self.assertEqual(self.parse("--resume", "a.log").resume, "a.log")
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.parse("--resume", "--overwrite")
+
+    def test_split_part_path(self):
+        self.assertEqual(lc.split_part_path(Path("d/x.part0003.log")), (Path("d/x.log"), 3))
+        self.assertEqual(lc.split_part_path(Path("d/x.log")), (Path("d/x.log"), 1))
+
+    def make(self, d, rel, text="old\n", age=0):
+        import os, time
+        p = d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(text.encode("utf-8"))
+        t = time.time() - age
+        os.utime(p, (t, t))
+        return p
+
+    def test_find_latest_matches_connection(self):
+        d = Path(tempfile.mkdtemp())
+        self.make(d, "2026/12_DEC/12_06_2026/09_00_00_COM5.log", age=100)
+        newest = self.make(d, "2026/12_DEC/12_07_2026/10_00_00_COM5.log", age=50)
+        self.make(d, "2026/12_DEC/12_07_2026/11_00_00_COM6.log", age=10)
+        self.make(d, "2026/12_DEC/12_07_2026/parsed_keyword/12_00_00_COM5_START.jsonl", age=0)
+        self.assertEqual(lc.find_latest_log(d, "COM5"), newest)
+        self.assertIsNone(lc.find_latest_log(d, "COM9"))
+
+    def test_find_latest_by_name_and_part(self):
+        d = Path(tempfile.mkdtemp())
+        self.make(d, "a/run.part0001.log", age=50)
+        p2 = self.make(d, "a/run.part0002.log", age=10)
+        self.assertEqual(lc.find_latest_log(d, "COM5", "run"), p2)
+
+    def test_resume_appends_with_banner(self):
+        d = Path(tempfile.mkdtemp())
+        p = self.make(d, "x/10_00_00_COM5.log")
+        w, path = lc.open_log_writer(args_for(log_dir=d, resume=""), "COM5")
+        self.assertEqual(path, p)
+        self.assertTrue(w.resumed)
+        with redirect_stdout(io.StringIO()):
+            lc.write_session_banner(w, False)
+        w.write("ts", "new", False, received=True)
+        w.close()
+        text = p.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("old\n"))
+        self.assertIn("SESSION RESUMED", text)
+        self.assertTrue(text.endswith("[ts] new\n"))
+
+    def test_resume_explicit_file_keeps_its_format(self):
+        d = Path(tempfile.mkdtemp())
+        p = self.make(d, "r.csv", "timestamp,matched,line\r\nts,0,old\r\n")
+        w, _ = lc.open_log_writer(args_for(log_dir=d, resume=str(p), format="text"), "COM5")
+        w.write("ts2", "new", False, received=True)
+        w.close()
+        rows = list(csv.reader(open(p, encoding="utf-8", newline="")))
+        self.assertEqual(rows, [["timestamp", "matched", "line"], ["ts", "0", "old"], ["ts2", "0", "new"]])
+
+    def test_resume_part_keeps_rotating_from_it(self):
+        d = Path(tempfile.mkdtemp())
+        p = self.make(d, "run.part0002.log", "x" * 100 + "\n")
+        w, path = lc.open_log_writer(args_for(log_dir=d, resume=str(p), max_mb=50 / (1024 * 1024)), "COM5")
+        self.assertEqual(path, p)
+        w.write("ts", "y", False, received=True)
+        w.close()
+        self.assertTrue((d / "run.part0003.log").is_file())
+        self.assertEqual(w.base_path, d / "run.log")
+
+    def test_nothing_to_resume_exits(self):
+        d = Path(tempfile.mkdtemp())
+        with self.assertRaises(SystemExit) as cm:
+            lc.open_log_writer(args_for(log_dir=d, resume=""), "COM5")
+        self.assertIn("no previous log", str(cm.exception))
+        with self.assertRaises(SystemExit):
+            lc.open_log_writer(args_for(log_dir=d, resume=str(d / "missing.log")), "COM5")
+
+
 def args_for(**over):
     base = dict(log_dir=Path(tempfile.mkdtemp()), name=None, overwrite=False, max_mb=0,
                 filter=None, color=False, mark_cmd="/mark", markers=False, filter_only=False,
@@ -478,6 +681,185 @@ class RetryTests(unittest.TestCase):
         # Without the reset it would give up after 3 attempts; it must survive
         # the two successful connections and stop only on two failures in a row.
         self.assertEqual(c.call_count, 6)
+
+
+class ThemeTests(unittest.TestCase):
+    def tearDown(self):
+        themes._state.update(theme=themes.THEMES[themes.DEFAULT_THEME], enabled=False)
+
+    def test_level_roles_follow_theme(self):
+        light = themes.THEMES["light"]
+        self.assertEqual(lc.level_color("x ERROR y", light), light.error)
+        self.assertEqual(lc.level_color("SUCCESS", light), light.success)
+        self.assertEqual(lc.level_color("pass", light), light.success)
+        self.assertEqual(lc.level_color("WARN: hot", light), light.warn)
+        self.assertIsNone(lc.level_color("nothing here", light))
+        self.assertNotEqual(light.error, themes.THEMES["default"].error)
+
+    def test_every_theme_has_distinct_error_and_success(self):
+        for t in themes.THEMES.values():
+            self.assertNotEqual(t.error, t.success, t.name)
+            self.assertNotEqual(t.warn, t.info, t.name)
+
+    def test_process_and_log_uses_active_theme(self):
+        themes.use_theme("light")
+        light = themes.THEMES["light"]
+        for line, want in (("ERROR boom", light.error), ("all PASS", light.success)):
+            with redirect_stdout(io.StringIO()) as out:
+                lc.process_and_log(line, None, False, FakeWriter(), True)
+            self.assertTrue(out.getvalue().startswith(want), line)
+        with redirect_stdout(io.StringIO()) as out:
+            lc.process_and_log("ERROR x", re.compile("x"), False, FakeWriter(), True)
+        self.assertTrue(out.getvalue().startswith(light.filter))
+
+    def test_marker_and_banner_use_theme(self):
+        themes.use_theme("navy")
+        with redirect_stdout(io.StringIO()) as out:
+            lc.write_marker(FakeWriter(), "a", True)
+            lc.write_session_banner(FakeWriter(), True)
+        self.assertIn(themes.THEMES["navy"].marker, out.getvalue())
+        self.assertIn(themes.THEMES["navy"].debug, out.getvalue())
+
+    def test_unknown_theme(self):
+        self.assertIn("unknown theme", themes.use_theme("nope"))
+
+    def test_parse_color(self):
+        self.assertEqual(themes.parse_color("#a0b1c2"), "#A0B1C2")
+        self.assertEqual(themes.parse_color("A0B1C2"), "#A0B1C2")
+        self.assertEqual(themes.parse_color("Navy"), themes.COLOR_NAMES["navy"])
+        with self.assertRaises(ValueError):
+            themes.parse_color("#12")
+
+    def test_args(self):
+        ap = argparse.ArgumentParser()
+        lc.add_common_args(ap)
+        a = ap.parse_args(["--theme", "Light", "--bg", "#102030"])
+        self.assertEqual((a.theme, a.bg, a.theme_cmd), ("light", "#102030", "/theme"))
+        for bad in (["--theme", "nope"], ["--bg", "zzz"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                ap.parse_args(bad)
+
+    def test_vt_window_colors_set_and_reset(self):
+        sent = []
+        w = themes.WindowColors(write=sent.append)
+        with mock.patch.object(themes.WindowColors, "_conhost", return_value=None):
+            self.assertIsNone(w.apply("#102030", "#FFFFFF"))
+            w.restore()
+            w.restore()  # second restore is a no-op
+        self.assertIn("\033]11;rgb:10/20/30\033\\", sent[0])
+        self.assertIn("\033]10;rgb:ff/ff/ff\033\\", sent[0])
+        self.assertEqual(sent[1:], ["\033]111\033\\\033]110\033\\"])
+
+    def test_bg_override_and_window_only_when_enabled(self):
+        win = mock.Mock()
+        win.apply.return_value = None
+        themes.use_theme("dark", "#123456", window=win)
+        win.apply.assert_not_called()          # colors off: no window change
+        self.assertEqual(themes.current().background, "#123456")
+        themes._state["enabled"] = True
+        themes.use_theme("light", window=win)
+        win.apply.assert_called_once_with("#FAFAFA", "#2B2B2B")
+
+    def test_theme_command(self):
+        with redirect_stdout(io.StringIO()) as out:
+            themes.handle_theme_command("")
+            themes.handle_theme_command("light")   # colors off
+        self.assertIn("[default]", out.getvalue())
+        self.assertIn("Colors are off", out.getvalue())
+        themes._state["enabled"] = True
+        with mock.patch.object(themes.WINDOW, "apply", return_value=None), \
+                redirect_stdout(io.StringIO()) as out:
+            themes.handle_theme_command("amber")
+            themes.handle_theme_command("bogus")
+        self.assertEqual(themes.current().name, "amber")
+        self.assertIn("Unknown theme", out.getvalue())
+
+    def test_run_guarded_restores_colors(self):
+        with mock.patch.object(themes, "start", return_value=None) as s, \
+                mock.patch.object(themes, "stop") as st, \
+                mock.patch.object(lc.sys.stdout, "isatty", return_value=True, create=True):
+            lc.run_guarded(lambda a: None, types.SimpleNamespace(color=True, theme="light", bg=None))
+        s.assert_called_once_with("light", None)
+        st.assert_called_once_with()
+
+    def test_reader_routes_theme_command(self):
+        got, sent = [], []
+        r = lc.StdinReader(True, "lf", "/mark", lambda label: None, sent.append,
+                           commands={"/theme": got.append, "/font": lambda a: None, "": print})
+        r.set_target(lambda d: None)
+        with mock.patch.object(lc.sys, "stdin", io.StringIO("/theme light\nhello\n")):
+            r.run()
+        self.assertEqual((got, sent), (["light"], ["hello"]))
+
+
+class EmptyLogTests(unittest.TestCase):
+    """A log that received nothing from the device is removed on close."""
+
+    def run_logger(self, d, lines=(), extra=None, **over):
+        args = args_for(log_dir=d, **over)
+        w, path = lc.open_log_writer(args, "COM5")
+        with redirect_stdout(io.StringIO()) as out:
+            lc.write_session_banner(w, False)
+            if extra:
+                extra(w)
+            for line in lines:
+                lc.process_and_log(line, None, False, w, False)
+            outcome = lc.close_log(w, d)
+        return path, outcome, out.getvalue()
+
+    def test_nothing_received_deletes_log_and_empty_folders(self):
+        d = Path(tempfile.mkdtemp())
+        path, outcome, out = self.run_logger(d)
+        self.assertEqual(outcome, "deleted")
+        self.assertFalse(path.exists())
+        self.assertEqual(list(d.iterdir()), [])   # YYYY/MM_MON/day folders gone too
+        self.assertTrue(d.is_dir())               # but never the log dir itself
+        self.assertIn("deleted empty log", out)
+
+    def test_markers_and_sent_lines_alone_dont_keep_it(self):
+        d = Path(tempfile.mkdtemp())
+        path, outcome, _ = self.run_logger(
+            d, extra=lambda w: (lc.write_marker(w, "x", False), lc.write_sent(w, "hi")))
+        self.assertEqual(outcome, "deleted")
+        self.assertFalse(path.exists())
+
+    def test_received_line_keeps_log(self):
+        d = Path(tempfile.mkdtemp())
+        path, outcome, _ = self.run_logger(d, ["hello"])
+        self.assertIsNone(outcome)
+        self.assertIn("hello", path.read_text(encoding="utf-8"))
+
+    def test_other_logs_in_folder_survive(self):
+        d = Path(tempfile.mkdtemp())
+        kept, _, _ = self.run_logger(d, ["hello"], name="keep")
+        path, outcome, _ = self.run_logger(d, name="empty")
+        self.assertEqual(outcome, "deleted")
+        self.assertTrue(kept.exists())
+
+    def test_appended_named_log_reverted(self):
+        d = Path(tempfile.mkdtemp())
+        first, _, _ = self.run_logger(d, ["hello"], name="run")
+        before = first.read_bytes()
+        path, outcome, out = self.run_logger(d, name="run")
+        self.assertEqual((path, outcome), (first, "reverted"))
+        self.assertEqual(first.read_bytes(), before)
+        self.assertIn("left as it was", out)
+
+    def test_resumed_log_reverted(self):
+        d = Path(tempfile.mkdtemp())
+        p = d / "10_00_00_COM5.log"
+        p.write_bytes(b"old\n")
+        _, outcome, _ = self.run_logger(d, resume="")
+        self.assertEqual(outcome, "reverted")
+        self.assertEqual(p.read_bytes(), b"old\n")
+
+    def test_filtered_out_lines_dont_count(self):
+        d = Path(tempfile.mkdtemp())
+        args = args_for(log_dir=d)
+        w, path = lc.open_log_writer(args, "COM5")
+        with redirect_stdout(io.StringIO()):
+            lc.process_and_log("noise", re.compile("ERR"), True, w, False)
+            self.assertEqual(lc.close_log(w, d), "deleted")
 
 
 class TeeStream(io.TextIOBase):

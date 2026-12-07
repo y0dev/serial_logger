@@ -13,8 +13,11 @@ import time
 
 from log_common import (
     add_common_args,
+    close_log,
+    console_commands,
     iter_lines,
     open_log_writer,
+    print_command_hints,
     process_and_log,
     run_guarded,
     start_stdin_reader,
@@ -42,12 +45,14 @@ def run(args):
     mark_cmd = args.mark_cmd if args.markers else None
     reader = start_stdin_reader(args.interactive, args.eol, mark_cmd,
                                 lambda label: write_marker(writer, label, color),
-                                lambda line: write_sent(writer, line))
-    print(f"Logging {args.host}:{args.port} to {log_path}")
+                                lambda line: write_sent(writer, line),
+                                commands=console_commands(args))
+    print(f"{'Resuming' if writer.resumed else 'Logging'} {args.host}:{args.port} to {log_path}")
     if args.interactive:
         print("Interactive mode: type to send to the connection.")
     if reader and mark_cmd:
         print(f"Type '{mark_cmd} [label]' then Enter to insert a marker.")
+    print_command_hints(reader)
     print("Press Ctrl+C to stop.\n")
     write_session_banner(writer, color)
 
@@ -81,7 +86,7 @@ def run(args):
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
-        writer.close()
+        close_log(writer, args.log_dir)
 
 
 def parse_args():
