@@ -35,7 +35,7 @@ python tcp_logger.py --host 192.168.1.50 --port 3121
 
 `run_serial.bat` and `run_tcp.bat` start the logger with fixed settings. Copy
 one, edit the settings block at the top (`COM_PORT`/`BAUD` or
-`TCP_HOST`/`TCP_PORT`, `LOG_DIR`, `EOL`), then double-click it. Extra options
+`TCP_HOST`/`TCP_PORT`, `LOG_DIR`, `EOL`, `FONT_SIZE`, `THEME`), then double-click it. Extra options
 can be added after the file name, e.g. `run_serial.bat --filter ERROR`.
 
 ### Options (both scripts)
@@ -45,11 +45,17 @@ can be added after the file name, e.g. `run_serial.bat --filter ERROR`.
 | `--log-dir DIR` | Root directory for logs (default `./logs`) |
 | `--name NAME` | Log filename; `.log`/`.csv`/`.jsonl` is added if there is no extension |
 | `--overwrite` | Overwrite the log instead of appending |
+| `--resume [FILE]` | Keep appending to a previous log (see [Resuming a log](#resuming-a-log)) |
 | `--max-mb N` | Start a new file after N MB (`<name>.part0001.log`, `.part0002.log`, ...) |
 | `--format text\|csv\|json` | File format; csv has `timestamp,matched,line` columns, json is one object per line |
 | `--filter REGEX` | Highlight matching lines (red) |
 | `--filter-only` | Only log and print lines matching `--filter` |
 | `--no-color` | Disable console colors (also off when output is redirected) |
+| `--theme NAME` | Console color theme (see [Themes](#themes)); default keeps the terminal's colors |
+| `--bg COLOR` | Window background (`#RRGGBB` or a name like `navy`), overriding the theme's |
+| `--theme-cmd CMD` | Command that switches theme while logging (default `/theme`; `""` disables) |
+| `--font-cmd CMD` | Command that changes the font size while logging (default `/font`; `""` disables) |
+| `--font-size N` | Console font size (5-72) while logging; the old size is restored on exit. Classic Windows console only: Windows Terminal ignores it (use its settings or Ctrl+=/Ctrl+-) |
 | `--no-timestamps` | Don't prefix lines with a timestamp (text format and console) |
 | `--date` | Include the date in every timestamp |
 | `--no-keywords` | Disable keyword parsing |
@@ -75,6 +81,41 @@ Type `/mark` or `/mark some label` and press Enter to insert a divider in the
 log, for example before starting a test. Marker lines are never sent to the
 device.
 
+Type `/font 20` to change the console font size while logging, `/font +` or
+`/font -` to step it by 2, or just `/font` to see the current size. Like
+`--font-size`, this works only in the classic Windows console, not Windows
+Terminal. The original size comes back when the logger exits. `/font` lines are
+never sent to the device or written to the log.
+
+Type `/theme light` (or any theme name) to switch the color theme while
+logging; `/theme` on its own lists the themes. Like `/font`, it is never sent
+or logged.
+
+### Themes
+
+A theme sets the window's background and text colors **and** the colors used
+for `ERROR`/`FAIL`, `WARN`, `INFO`, `SUCCESS`/`PASS`, `DEBUG`, markers and
+`--filter` hits, so those stay readable on its background.
+
+| Theme | Look |
+| --- | --- |
+| `default` | The terminal's own colors (no background change) |
+| `dark` | Charcoal background, soft text |
+| `light` | Near-white background, dark text |
+| `navy` | Deep blue background |
+| `green` | Retro green on black |
+| `amber` | Retro amber on black |
+| `high-contrast` | Black background, maximum contrast |
+
+```
+python main.py --port COM5 --theme light
+python main.py --port COM5 --theme dark --bg "#202830"
+```
+
+The original window colors are restored when the logger exits. Themes work in
+the classic Windows console and in Windows Terminal, and are off with
+`--no-color` or when output is redirected. The log file is never colored.
+
 ### Log location
 
 All runs of a day share one folder; each run's log is named after its start
@@ -86,6 +127,35 @@ logs/YYYY/MM_MON/MM_DD_YYYY/HH_MM_SS_<port>.log
 
 With `--name`, the log is named exactly as given (no time prefix), so
 `--overwrite` can replace it on the next run.
+
+### Resuming a log
+
+`--resume` keeps writing to an earlier log instead of starting a new one, for
+example after a reboot or a closed window:
+
+```
+python main.py --port COM5 --resume                  # latest COM5 log under --log-dir
+python main.py --port COM5 --resume logs/2026/12_DEC/12_06_2026/09_15_00_COM5.log
+python main.py --port COM5 --name soak --resume      # latest log named soak
+```
+
+Without a file, the most recently written log for the same port is used
+(for `tcp_logger.py`, the latest TCP log), searching every day folder. The log
+stays where it is, even if that's an earlier day's folder, and a
+`==== SESSION RESUMED <date time> ====` line marks where the new run begins.
+The file keeps its own format (`.csv` stays CSV whatever `--format` says),
+keyword results continue in the same `parsed_keyword` files, and resuming a
+`.partNNNN` file keeps rotating from that part when `--max-mb` is set.
+`--resume` can't be combined with `--overwrite`.
+
+### Empty logs
+
+If the logger closes without receiving a single line from the device (for
+example the board was off or the port never opened), the run's log is deleted,
+along with any day/month/year folders that are left empty. Markers and lines
+you typed don't count, and neither do lines hidden by `--filter-only`. A
+resumed or appended-to log is put back exactly as it was instead of being
+deleted.
 
 ### Line endings
 
