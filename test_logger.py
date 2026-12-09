@@ -25,6 +25,7 @@ sys.path.insert(0, str(HERE))
 
 import log_common as lc  # noqa: E402
 import main as serial_main  # noqa: E402
+import parse_log  # noqa: E402
 import tcp_logger  # noqa: E402
 import themes  # noqa: E402
 from keyword_parser import KEYWORDS, KeywordParser  # noqa: E402
@@ -742,6 +743,98 @@ class EmptyLogTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             lc.process_and_log("noise", re.compile("ERR"), True, w, False)
             self.assertEqual(lc.close_log(w, d), "deleted")
+
+
+class ParseLogTests(unittest.TestCase):
+    """parse_log.py: keyword parsing over saved files."""
+    KW = {"BOOT": r"Boot complete in (?P<ms>\d+) ms|\bBOOT\b"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        p = mock.patch.object(parse_log, "KEYWORDS", self.KW)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, name, text):
+        path = self.d / name
+        path.write_text(text, encoding="utf-8", newline="")
+        return path
+
+    def run_main(self, *argv):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = parse_log.main([str(a) for a in argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def results(self, stem="x"):
+        f = self.d / "parsed_keyword" / f"{stem}_BOOT.jsonl"
+        return [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines()]
+
+    def test_text_log_strips_timestamps_and_logger_lines(self):
+        log = self.write("x.log", "==== SESSION STARTED 2026-12-08 12:00:00.000 ====\n"
+                                  "[12:00:01.000] BOOT\n"
+                                  "[12:00:01.100] [TX] reset\n"
+                                  "[12:00:01.150] ==== MARKER: a ====\n"
+                                  "[2026-12-08 12:00:01.200] Boot complete in 1520 ms\n")
+        code, out, _ = self.run_main(log)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.results(), [{"keyword": "BOOT", "fields": {"ms": "1520"},
+                                           "lines": "Boot complete in 1520 ms"}])
+        self.assertIn("x.log:5] Parsed keyword 'BOOT'", out)
+        self.assertIn("BOOT: 1", out)
+
+    def test_plain_capture_with_crlf(self):
+        log = self.write("x.txt", "BOOT\r\nBoot complete in 7 ms\r\n")
+        self.run_main(log)
+        self.assertEqual(self.results()[0]["fields"], {"ms": "7"})
+
+    def test_csv_and_json_logs(self):
+        self.write("c.csv", 'timestamp,matched,line\r\n12:00:01.000,0,BOOT\r\n'
+                            '12:00:01.100,0,"Boot complete in 3 ms"\r\n')
+        self.write("j.jsonl", json.dumps({"timestamp": "t", "matched": False, "line": "BOOT"}) + "\n"
+                              + json.dumps({"timestamp": "t", "matched": False,
+                                            "line": "Boot complete in 4 ms"}) + "\n")
+        self.run_main(self.d / "c.csv", self.d / "j.jsonl")
+        self.assertEqual(self.results("c")[0]["fields"], {"ms": "3"})
+        self.assertEqual(self.results("j")[0]["fields"], {"ms": "4"})
+
+    def test_rotated_parts_parse_as_one_log(self):
+        self.write("x.part0002.log", "[12:00:02.000] Boot complete in 9 ms\n")
+        self.write("x.part0001.log", "[12:00:01.000] BOOT\n")
+        code, out, _ = self.run_main(self.d / "x.part*.log")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.results()[0]["fields"], {"ms": "9"})
+        self.assertIn("(2 parts)", out)
+
+    def test_rerun_replaces_unless_append(self):
+        log = self.write("x.log", "BOOT\nBoot complete in 1 ms\n")
+        self.run_main(log)
+        self.run_main(log)
+        self.assertEqual(len(self.results()), 1)
+        self.run_main(log, "--append")
+        self.assertEqual(len(self.results()), 2)
+
+    def test_no_save_and_out_dir(self):
+        log = self.write("x.log", "BOOT\nBoot complete in 1 ms\n")
+        _, out, _ = self.run_main(log, "--no-save")
+        self.assertIn("Parsed keyword 'BOOT'", out)
+        self.assertFalse((self.d / "parsed_keyword").exists())
+        self.run_main(log, "--out-dir", self.d / "elsewhere")
+        self.assertTrue((self.d / "elsewhere" / "parsed_keyword" / "x_BOOT.jsonl").is_file())
+
+    def test_raw_keeps_lines_as_is(self):
+        log = self.write("x.log", "[12:00:01.000] BOOT\n[12:00:01.100] Boot complete in 2 ms\n")
+        self.run_main(log, "--raw")
+        self.assertEqual(self.results()[0]["lines"], "[12:00:01.100] Boot complete in 2 ms")
+
+    def test_missing_file_and_trailing_keyword(self):
+        log = self.write("x.log", "BOOT\n")
+        code, out, err = self.run_main(log, self.d / "nope.log")
+        self.assertEqual(code, 1)
+        self.assertIn("No such file", err)
+        self.assertIn("ends right after a 'BOOT' line", out)
+        self.assertIn("no keyword results", out)
 
 
 class TeeStream(io.TextIOBase):

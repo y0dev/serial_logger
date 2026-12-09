@@ -41,7 +41,8 @@ class KeywordParser:
         data: The StartData from the most recent START line, or None.
     """
 
-    def __init__(self, session_dir=None, keywords=KEYWORDS, file_prefix=""):
+    def __init__(self, session_dir=None, keywords=KEYWORDS, file_prefix="",
+                 overwrite=False):
         """Initializes the parser.
 
         Args:
@@ -55,12 +56,15 @@ class KeywordParser:
                 that share a session directory keep separate files.
             keywords: Mapping of keyword name to a regular expression, given
                 either as a string or as an already compiled pattern.
+            overwrite: Start each result file afresh on its first result
+                instead of appending (used when re-parsing a saved log).
         """
         self.pending = None
         self.session_dir = Path(session_dir) / "parsed_keyword" if session_dir else None
         self.patterns = {name: re.compile(pattern) for name, pattern in keywords.items()}
         self.data = None
         self.file_prefix = file_prefix
+        self.mode = "w" if overwrite else "a"
         self._files = {}  # keyword -> open .jsonl file, kept open for the session
 
     def feed(self, line):
@@ -96,7 +100,7 @@ class KeywordParser:
         if f is None:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             path = self.session_dir / f"{self.file_prefix}{result['keyword']}.jsonl"
-            f = self._files[result["keyword"]] = open(path, "a", encoding="utf-8")
+            f = self._files[result["keyword"]] = open(path, self.mode, encoding="utf-8")
         f.write(json.dumps(result, ensure_ascii=False) + "\n")
         f.flush()  # keep results on disk if the logger is killed
 
