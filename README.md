@@ -220,6 +220,35 @@ elif name == "BOOT":
 
 To turn keyword parsing off, pass `--no-keywords` or set `KEYWORDS = {}`.
 
+### Parse a saved file
+
+`parse_log.py` runs the same keyword parsing over files you already have, with
+no port or socket:
+
+```
+python parse_log.py logs/2026-12-08/14_22_01_COM5.log
+python parse_log.py "logs/2026-12-08/*.log"      # wildcards work on Windows too
+python parse_log.py capture.txt --no-save
+```
+
+It reads logs made by `main.py`/`tcp_logger.py` in any `--format`. It removes
+the timestamps and skips `[TX]`, marker and session lines first, so it sees
+the same lines the live parser did. It also reads plain text captures from
+other tools. Rotated parts (`x.part0001.log`, `x.part0002.log`, ...) are read
+as one log, in part order.
+
+Results are printed and saved where the logger saves them,
+`parsed_keyword/<log name>_<KEYWORD>.jsonl` next to the log. Re-parsing a log
+**replaces** these files, so they always match the current `KEYWORDS`.
+
+| Option | Description |
+| --- | --- |
+| `--out-dir DIR` | Save to `DIR/parsed_keyword/` instead of next to each log |
+| `--no-save` | Print results only |
+| `--append` | Add to existing result files instead of replacing them |
+| `--raw` | Parse every line exactly as written (no timestamp stripping or line skipping; `.csv`/`.jsonl` read as text) |
+| `-q`, `--quiet` | Print only the per-log summary |
+
 ## Tests
 
 ```
@@ -238,5 +267,6 @@ test fails. The tests use mocks, so no hardware or network is needed.
 | `tcp_logger.py` | TCP socket logger |
 | `log_common.py` | Shared code: line splitting, log writer, markers, arguments |
 | `keyword_parser.py` | Keyword matching and field extraction |
+| `parse_log.py` | Keyword parsing of saved log files |
 | `test_logger.py` | Test suite |
 | `run_serial.bat`, `run_tcp.bat` | Launcher templates |
