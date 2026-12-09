@@ -1,10 +1,8 @@
 """Shared helpers for serial_logger.py and tcp_logger.py."""
 import argparse
 import csv
-import ctypes
 import datetime
 import json
-import os
 import re
 import sys
 import threading
@@ -410,7 +408,7 @@ class StdinReader(threading.Thread):
     def __init__(self, interactive, eol, mark_cmd, on_marker, on_sent=None,
                  commands=None):
         """commands: {command: handler(arg)} for console-only commands such as
-        /font and /theme; like the mark command they are never sent."""
+        /theme; like the mark command they are never sent."""
         super().__init__(daemon=True)
         self.interactive = interactive
         self.suffix = EOL_MAP[eol]
@@ -478,158 +476,6 @@ class StdinReader(threading.Thread):
             if self.on_sent:
                 self.on_sent(line)
 
-FONT_SIZE_MIN, FONT_SIZE_MAX = 5, 72
-
-
-def font_size_arg(value):
-    """argparse type for --font-size: an int in [FONT_SIZE_MIN, FONT_SIZE_MAX]."""
-    try:
-        n = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"invalid font size: {value!r}")
-    if not FONT_SIZE_MIN <= n <= FONT_SIZE_MAX:
-        raise argparse.ArgumentTypeError(
-            f"font size must be {FONT_SIZE_MIN}-{FONT_SIZE_MAX}, got {n}")
-    return n
-
-
-if sys.platform == "win32":
-    from ctypes import wintypes
-
-    class _COORD(ctypes.Structure):
-        _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
-
-    class _CONSOLE_FONT_INFOEX(ctypes.Structure):
-        _fields_ = [("cbSize", wintypes.ULONG),
-                    ("nFont", wintypes.DWORD),
-                    ("dwFontSize", _COORD),
-                    ("FontFamily", wintypes.UINT),
-                    ("FontWeight", wintypes.UINT),
-                    ("FaceName", wintypes.WCHAR * 32)]
-
-
-def _console_font_api():
-    """Return (kernel32, stdout handle) or None when there's no Windows console."""
-    if sys.platform != "win32":
-        return None
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetStdHandle.restype = wintypes.HANDLE
-    k32.GetStdHandle.argtypes = [wintypes.DWORD]
-    for fn in (k32.GetCurrentConsoleFontEx, k32.SetCurrentConsoleFontEx):
-        fn.restype = wintypes.BOOL
-        fn.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_CONSOLE_FONT_INFOEX)]
-    handle = k32.GetStdHandle(wintypes.DWORD(-11 & 0xFFFFFFFF))  # STD_OUTPUT_HANDLE
-    if not handle or handle == wintypes.HANDLE(-1).value:
-        return None
-    return k32, handle
-
-
-FONT_STEP = 2  # size change for "/font +" and "/font -"
-
-
-class ConsoleFont:
-    """Console font size control shared by --font-size and the /font command.
-
-    Works in the classic Windows console (conhost, e.g. a double-clicked
-    .bat). Windows Terminal and other terminals manage their own font, so
-    there every change is refused with a reason instead.
-
-    The font in use before the first change is remembered so restore() can
-    put the user's window back the way it was on exit.
-    """
-
-    def __init__(self):
-        self._original = None
-        self._lock = threading.Lock()  # /font runs on the stdin thread
-
-    @staticmethod
-    def _api():
-        """Return ((kernel32, handle), None) or (None, reason it can't work)."""
-        if os.environ.get("WT_SESSION"):
-            return None, ("Windows Terminal manages its own font; use its settings "
-                          "or Ctrl+= / Ctrl+-")
-        api = _console_font_api() if sys.stdout.isatty() else None
-        if api is None:
-            return None, "only works in a Windows console window"
-        return api, None
-
-    @staticmethod
-    def _read(api):
-        k32, handle = api
-        info = _CONSOLE_FONT_INFOEX()
-        info.cbSize = ctypes.sizeof(_CONSOLE_FONT_INFOEX)
-        if not k32.GetCurrentConsoleFontEx(handle, False, ctypes.byref(info)):
-            return None
-        return info
-
-    def current(self):
-        """Return (size, None), or (None, reason) if it can't be read."""
-        api, reason = self._api()
-        if api is None:
-            return None, reason
-        info = self._read(api)
-        if info is None:
-            return None, f"couldn't read the console font (error {ctypes.get_last_error()})"
-        return info.dwFontSize.Y, None
-
-    def set(self, size):
-        """Set the font height; return None on success, else the reason it failed."""
-        api, reason = self._api()
-        if api is None:
-            return reason
-        with self._lock:
-            info = self._read(api)
-            if info is None:
-                return f"couldn't read the console font (error {ctypes.get_last_error()})"
-            if self._original is None:
-                self._original = _CONSOLE_FONT_INFOEX.from_buffer_copy(info)
-            info.dwFontSize.X = 0  # let the console pick the matching width
-            info.dwFontSize.Y = size
-            k32, handle = api
-            if not k32.SetCurrentConsoleFontEx(handle, False, ctypes.byref(info)):
-                return f"couldn't set the console font size (error {ctypes.get_last_error()})"
-        return None
-
-    def restore(self):
-        """Put back the font from before the first set() (no-op if never changed)."""
-        with self._lock:
-            saved, self._original = self._original, None
-        if saved is None:
-            return
-        api, _ = self._api()
-        if api:
-            k32, handle = api
-            k32.SetCurrentConsoleFontEx(handle, False, ctypes.byref(saved))
-
-
-CONSOLE_FONT = ConsoleFont()
-
-
-def handle_font_command(arg, font=CONSOLE_FONT):
-    """Handle '/font [N|+|-]' typed while logging. Console only: nothing is
-    logged and nothing is sent to the device.
-    """
-    arg = arg.strip()
-    cur, reason = font.current()
-    if not arg:
-        print(f"Console font size: {cur}" if cur else f"Font size unavailable: {reason}")
-        return
-    if arg in ("+", "-"):
-        if cur is None:
-            print(f"Font size unchanged: {reason}")
-            return
-        size = cur + (FONT_STEP if arg == "+" else -FONT_STEP)
-        size = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, size))
-    else:
-        try:
-            size = font_size_arg(arg)
-        except argparse.ArgumentTypeError as exc:
-            print(f"{exc}; usage: /font N, /font + or /font -")
-            return
-    err = font.set(size)
-    print(f"Font size unchanged: {err}" if err else f"Console font size: {size}")
-
-
 def run_guarded(run, args):
     """Run run(args), exiting quietly with status 130 on Ctrl+C (including
     during port selection or log setup, before run()'s own cleanup is armed).
@@ -639,11 +485,6 @@ def run_guarded(run, args):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
-    font_size = getattr(args, "font_size", None)
-    if font_size:
-        err = CONSOLE_FONT.set(font_size)
-        if err:
-            print(f"Note: --font-size ignored: {err}.", file=sys.stderr)
     if getattr(args, "color", False) and sys.stdout.isatty():
         err = themes.start(getattr(args, "theme", themes.DEFAULT_THEME), getattr(args, "bg", None))
         if err:
@@ -654,14 +495,12 @@ def run_guarded(run, args):
         print("\nStopped.")
         sys.exit(130)
     finally:
-        themes.stop()           # undo --theme/--bg and /theme changes
-        CONSOLE_FONT.restore()  # undo --font-size and /font changes
+        themes.stop()  # undo --theme/--bg and /theme changes
 
 
 def console_commands(args):
     """The console-only commands enabled by args: {command: handler}."""
-    cmds = {getattr(args, "font_cmd", None): handle_font_command,
-            getattr(args, "theme_cmd", None): themes.handle_theme_command}
+    cmds = {getattr(args, "theme_cmd", None): themes.handle_theme_command}
     return {c: h for c, h in cmds.items() if c}
 
 
@@ -669,8 +508,7 @@ def print_command_hints(reader):
     """Tell the user about the console-only commands the reader accepts."""
     if not reader:
         return
-    hints = {handle_font_command: "'{c} N' (or + / -) changes the font size",
-             themes.handle_theme_command: "'{c} NAME' changes the color theme ('{c}' lists them)"}
+    hints = {themes.handle_theme_command: "'{c} NAME' changes the color theme ('{c}' lists them)"}
     for cmd, handler in reader.commands.items():
         if handler in hints:
             print("Type " + hints[handler].format(c=cmd) + ".")
@@ -734,9 +572,6 @@ def add_common_args(parser):
     parser.add_argument("--max-mb", type=float, default=0, help="Roll over to a new log file once it exceeds this many MB (default: off). Parts are named <name>.partNNNN.<ext>")
     parser.add_argument("--filter", help="Regex; matching lines are highlighted in the console")
     parser.add_argument("--no-color", dest="color", action="store_false", help="Disable all console color (log-level coloring and --filter highlight); color is also auto-disabled when output isn't a terminal")
-    parser.add_argument("--font-size", type=font_size_arg, metavar="N",
-                        help=f"Console font size ({FONT_SIZE_MIN}-{FONT_SIZE_MAX}) while logging; restored on exit. "
-                             "Classic Windows console only (Windows Terminal ignores it)")
     parser.add_argument("--theme", type=str.lower, choices=list(themes.THEMES), default=themes.DEFAULT_THEME,
                         help="Console color theme: window background/text plus matching colors for "
                              "ERROR/WARN/INFO/SUCCESS, markers and --filter hits (default: default, the "
@@ -748,9 +583,6 @@ def add_common_args(parser):
     parser.add_argument("--theme-cmd", default="/theme", metavar="CMD",
                         help="Type 'CMD NAME' then Enter to switch theme while logging; bare CMD lists "
                              "themes (default: /theme; \"\" disables)")
-    parser.add_argument("--font-cmd", default="/font", metavar="CMD",
-                        help="Type 'CMD N', 'CMD +' or 'CMD -' then Enter to change the console font size "
-                             "while logging; bare CMD shows the size (default: /font; \"\" disables)")
     parser.add_argument("--mark-cmd", default="/mark", help="Type this (optionally followed by a label) then Enter to insert a marker in the log; works while interacting (default: /mark)")
     parser.add_argument("--no-markers", dest="markers", action="store_false", help="Disable the marker command")
     parser.add_argument("--filter-only", action="store_true", help="Only log/print lines matching --filter")

@@ -35,7 +35,7 @@ python tcp_logger.py --host 192.168.1.50 --port 3121
 
 `run_serial.bat` and `run_tcp.bat` start the logger with fixed settings. Copy
 one, edit the settings block at the top (`COM_PORT`/`BAUD` or
-`TCP_HOST`/`TCP_PORT`, `LOG_DIR`, `EOL`, `FONT_SIZE`, `THEME`), then double-click it. Extra options
+`TCP_HOST`/`TCP_PORT`, `LOG_DIR`, `EOL`, `THEME`), then double-click it. Extra options
 can be added after the file name, e.g. `run_serial.bat --filter ERROR`.
 
 ### Options (both scripts)
@@ -54,8 +54,6 @@ can be added after the file name, e.g. `run_serial.bat --filter ERROR`.
 | `--theme NAME` | Console color theme (see [Themes](#themes)); default keeps the terminal's colors |
 | `--bg COLOR` | Window background (`#RRGGBB` or a name like `navy`), overriding the theme's |
 | `--theme-cmd CMD` | Command that switches theme while logging (default `/theme`; `""` disables) |
-| `--font-cmd CMD` | Command that changes the font size while logging (default `/font`; `""` disables) |
-| `--font-size N` | Console font size (5-72) while logging; the old size is restored on exit. Classic Windows console only: Windows Terminal ignores it (use its settings or Ctrl+=/Ctrl+-) |
 | `--no-timestamps` | Don't prefix lines with a timestamp (text format and console) |
 | `--date` | Include the date in every timestamp |
 | `--no-keywords` | Disable keyword parsing |
@@ -81,15 +79,9 @@ Type `/mark` or `/mark some label` and press Enter to insert a divider in the
 log, for example before starting a test. Marker lines are never sent to the
 device.
 
-Type `/font 20` to change the console font size while logging, `/font +` or
-`/font -` to step it by 2, or just `/font` to see the current size. Like
-`--font-size`, this works only in the classic Windows console, not Windows
-Terminal. The original size comes back when the logger exits. `/font` lines are
-never sent to the device or written to the log.
-
 Type `/theme light` (or any theme name) to switch the color theme while
-logging; `/theme` on its own lists the themes. Like `/font`, it is never sent
-or logged.
+logging; `/theme` on its own lists the themes. Theme commands are never sent
+to the device or written to the log.
 
 ### Themes
 

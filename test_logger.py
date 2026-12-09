@@ -428,124 +428,6 @@ class RunGuardedTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
-class FontSizeTests(unittest.TestCase):
-    def parse(self, *argv):
-        ap = argparse.ArgumentParser()
-        lc.add_common_args(ap)
-        return ap.parse_args(list(argv))
-
-    def test_default_none(self):
-        self.assertIsNone(self.parse().font_size)
-
-    def test_valid_and_out_of_range(self):
-        self.assertEqual(self.parse("--font-size", "20").font_size, 20)
-        for bad in ("4", "73", "big"):
-            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-                self.parse("--font-size", bad)
-
-    def test_run_guarded_sets_and_restores(self):
-        with mock.patch.object(lc.CONSOLE_FONT, "set", return_value=None) as s, \
-                mock.patch.object(lc.CONSOLE_FONT, "restore") as r:
-            lc.run_guarded(lambda a: None, types.SimpleNamespace(font_size=18))
-        s.assert_called_once_with(18)
-        r.assert_called_once_with()
-
-    def test_run_guarded_restores_on_error(self):
-        def boom(a):
-            raise RuntimeError("x")
-        with mock.patch.object(lc.CONSOLE_FONT, "set", return_value=None), \
-                mock.patch.object(lc.CONSOLE_FONT, "restore") as r, \
-                self.assertRaises(RuntimeError):
-            lc.run_guarded(boom, types.SimpleNamespace(font_size=18))
-        r.assert_called_once_with()
-
-    def test_no_font_size_leaves_console_alone(self):
-        with mock.patch.object(lc.CONSOLE_FONT, "set") as s:
-            lc.run_guarded(lambda a: None, types.SimpleNamespace(font_size=None))
-        s.assert_not_called()
-
-    def test_windows_terminal_is_refused(self):
-        with mock.patch.dict(lc.os.environ, {"WT_SESSION": "1"}):
-            self.assertIn("Windows Terminal", lc.ConsoleFont().set(18))
-            self.assertIsNone(lc.ConsoleFont().current()[0])
-
-    def test_failed_font_size_prints_note(self):
-        with mock.patch.object(lc.CONSOLE_FONT, "set", return_value="nope"), \
-                mock.patch.object(lc.CONSOLE_FONT, "restore"), \
-                redirect_stderr(io.StringIO()) as err:
-            lc.run_guarded(lambda a: None, types.SimpleNamespace(font_size=18))
-        self.assertIn("--font-size ignored: nope", err.getvalue())
-
-
-class FakeFont:
-    def __init__(self, size=14, reason=None):
-        self.size, self.reason, self.sets = size, reason, []
-
-    def current(self):
-        return (None, self.reason) if self.reason else (self.size, None)
-
-    def set(self, size):
-        if self.reason:
-            return self.reason
-        self.sets.append(size)
-        self.size = size
-        return None
-
-
-class FontCommandTests(unittest.TestCase):
-    def cmd(self, arg, font):
-        with redirect_stdout(io.StringIO()) as out:
-            lc.handle_font_command(arg, font)
-        return out.getvalue()
-
-    def test_set_absolute(self):
-        f = FakeFont()
-        self.assertIn("20", self.cmd("20", f))
-        self.assertEqual(f.sets, [20])
-
-    def test_step_and_clamp(self):
-        f = FakeFont(14)
-        self.cmd("+", f)
-        self.cmd("-", f)
-        self.cmd("-", f)
-        self.assertEqual(f.sets, [16, 14, 12])
-        f = FakeFont(lc.FONT_SIZE_MAX)
-        self.cmd("+", f)
-        self.assertEqual(f.sets, [lc.FONT_SIZE_MAX])
-
-    def test_bare_shows_size(self):
-        f = FakeFont(14)
-        self.assertIn("14", self.cmd("", f))
-        self.assertEqual(f.sets, [])
-
-    def test_bad_value(self):
-        f = FakeFont()
-        self.assertIn("usage", self.cmd("huge", f))
-        self.assertIn("usage", self.cmd("200", f))
-        self.assertEqual(f.sets, [])
-
-    def test_unsupported_reports_reason(self):
-        f = FakeFont(reason="no console")
-        self.assertIn("no console", self.cmd("20", f))
-        self.assertIn("no console", self.cmd("+", f))
-
-    def test_reader_routes_font_command_and_never_sends_it(self):
-        fonts, wire, sent = [], [], []
-        r = lc.StdinReader(True, "lf", "/mark", lambda label: None, sent.append,
-                           commands={"/font": fonts.append})
-        r.set_target(wire.append)
-        with mock.patch.object(lc.sys, "stdin", io.StringIO("/font 20\n/font\n/fontx\n")):
-            r.run()
-        self.assertEqual(fonts, ["20", ""])
-        self.assertEqual(sent, ["/fontx"])
-
-    def test_font_cmd_arg(self):
-        ap = argparse.ArgumentParser()
-        lc.add_common_args(ap)
-        self.assertEqual(ap.parse_args([]).font_cmd, "/font")
-        self.assertEqual(ap.parse_args(["--font-cmd", ""]).font_cmd, "")
-
-
 class ResumeTests(unittest.TestCase):
     def parse(self, *argv):
         ap = argparse.ArgumentParser()
@@ -785,7 +667,7 @@ class ThemeTests(unittest.TestCase):
     def test_reader_routes_theme_command(self):
         got, sent = [], []
         r = lc.StdinReader(True, "lf", "/mark", lambda label: None, sent.append,
-                           commands={"/theme": got.append, "/font": lambda a: None, "": print})
+                           commands={"/theme": got.append, "": print})
         r.set_target(lambda d: None)
         with mock.patch.object(lc.sys, "stdin", io.StringIO("/theme light\nhello\n")):
             r.run()
