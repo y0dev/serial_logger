@@ -62,6 +62,7 @@ can be added after the file name, e.g. `run_serial.bat --filter ERROR`.
 | `--eol lf\|cr\|crlf\|none` | Line ending added to what you type (default `lf`) |
 | `--mark-cmd CMD` | Command that inserts a marker (default `/mark`) |
 | `--no-markers` | Disable the marker command |
+| `--new-cmd CMD` | Command that closes the log and starts a new one (default `/new`; `""` disables) |
 
 `main.py` also takes `--port`, `--baud` (default 115200) and `--list-ports`.
 `tcp_logger.py` takes `--host` (default `localhost`) and a required `--port`.
@@ -78,6 +79,13 @@ shows what you sent and when. Lines that fail to send are not logged.
 Type `/mark` or `/mark some label` and press Enter to insert a divider in the
 log, for example before starting a test. Marker lines are never sent to the
 device.
+
+Type `/new` to close the current log and continue in a new one without
+disconnecting. The new log is named `HH_MM_SS_<port>.log` as usual, or
+`/new boot test` names it `boot_test.log`. If that name is taken, `_2`, `_3`,
+... is added. Keyword results follow the new log's name, and a log that
+received nothing is deleted as described in [Empty logs](#empty-logs). Like
+`/mark`, it is never sent to the device.
 
 Type `/theme light` (or any theme name) to switch the color theme while
 logging; `/theme` on its own lists the themes. Theme commands are never sent
