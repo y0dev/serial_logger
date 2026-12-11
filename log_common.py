@@ -192,21 +192,40 @@ class LogWriter:
         (an appended/resumed log cut back to its old size); else None.
         """
         with self._lock:
-            self.file.close()
-            if not self.discard_empty or self.received:
-                return None
-            outcome = "deleted"
-            for path, old_size in self._opened:
-                try:
-                    if old_size is None:
-                        path.unlink()
-                    else:
-                        with open(path, "r+b") as f:
-                            f.truncate(old_size)
-                        outcome = "reverted"
-                except OSError:
-                    pass
-            return outcome
+            return self._finish()
+
+    def _finish(self):
+        """close() without taking the lock."""
+        self.file.close()
+        if not self.discard_empty or self.received:
+            return None
+        outcome = "deleted"
+        for path, old_size in self._opened:
+            try:
+                if old_size is None:
+                    path.unlink()
+                else:
+                    with open(path, "r+b") as f:
+                        f.truncate(old_size)
+                    outcome = "reverted"
+            except OSError:
+                pass
+        return outcome
+
+    def switch(self, base_path):
+        """Close the current log and carry on in a new one at base_path, so
+        everything already holding this writer logs there. Returns the old
+        log's close() outcome. If the new file can't be opened, raises OSError
+        and the current log stays in use.
+        """
+        fresh = LogWriter(base_path, self.fmt, self.timestamps, self.date,
+                          max_bytes=self.max_bytes, discard_empty=self.discard_empty)
+        with self._lock:
+            outcome = self._finish()
+            state = vars(fresh).copy()
+            del state["_lock"]  # keep ours: other threads may be waiting on it
+            vars(self).update(state)
+        return outcome
 
 
 
@@ -264,11 +283,17 @@ def close_log(writer, log_dir=None):
     day/month/year folders left empty under log_dir are removed.
     """
     outcome = writer.close()
+    _report_closed(outcome, writer.base_path, writer.path, log_dir)
+    return outcome
+
+
+def _report_closed(outcome, base_path, path, log_dir):
+    """Report a close() outcome and remove folders a deleted log left empty."""
     if outcome == "deleted":
-        print(f"Nothing received; deleted empty log {writer.base_path.name}")
+        print(f"Nothing received; deleted empty log {base_path.name}")
         if log_dir is not None:
             root = Path(log_dir).resolve()
-            d = writer.base_path.parent.resolve()
+            d = base_path.parent.resolve()
             while d != root and root in d.parents:
                 try:
                     d.rmdir()  # only succeeds when empty
@@ -276,8 +301,43 @@ def close_log(writer, log_dir=None):
                     break
                 d = d.parent
     elif outcome == "reverted":
-        print(f"Nothing received; {writer.path.name} left as it was")
-    return outcome
+        print(f"Nothing received; {path.name} left as it was")
+
+
+def new_log_path(args, prefix, fmt, name=""):
+    """Path for a log started while running (/new): <name>.<ext>, or
+    HH_MM_SS_<prefix>.<ext> without a name, in today's folder. _2, _3, ... is
+    added if that log already exists, so nothing is appended to or overwritten.
+    """
+    now = datetime.datetime.now()
+    ext = FORMAT_EXT[fmt]
+    stem = safe_prefix(name)  # typed by hand: keep it a plain file name
+    if stem.endswith(f".{ext}"):
+        stem = stem[:-len(ext) - 1]
+    base = log_base_path(Path(build_session_log_dir(args.log_dir, now)), prefix,
+                         f"{stem}.{ext}" if stem else None, ext, now)
+    path, n = base, 1
+    while path.exists() or path.with_name(f"{path.stem}.part0001{path.suffix}").exists():
+        n += 1
+        path = base.with_name(f"{base.stem}_{n}{base.suffix}")
+    return path
+
+
+def start_new_log(args, prefix, writer, kw_parser=None, color=True, name=""):
+    """Close the current log and open a new one; the connection stays up."""
+    old_base, old_path = writer.base_path, writer.path
+    try:
+        outcome = writer.switch(new_log_path(args, prefix, writer.fmt, name))
+    except OSError as exc:
+        print(f"Can't open a new log: {exc}; still logging to {old_path}", file=sys.stderr)
+        return
+    if outcome is None:
+        print(f"Closed {old_path}")
+    _report_closed(outcome, old_base, old_path, args.log_dir)
+    if kw_parser:  # keyword results are named after the log they came from
+        kw_parser.retarget(writer.base_path.parent, f"{writer.base_path.stem}_")
+    print(f"Logging to {writer.path}")
+    write_session_banner(writer, color)
 
 
 def resume_log_writer(args, prefix):
@@ -498,16 +558,24 @@ def run_guarded(run, args):
         themes.stop()  # undo --theme/--bg and /theme changes
 
 
-def console_commands(args):
-    """The console-only commands enabled by args: {command: handler}."""
+def console_commands(args, on_new_log=None):
+    """The console-only commands enabled by args: {command: handler}.
+
+    on_new_log: called with the name typed after --new-cmd ("" if none).
+    """
     cmds = {getattr(args, "theme_cmd", None): themes.handle_theme_command}
+    if on_new_log:
+        cmds[getattr(args, "new_cmd", None)] = on_new_log
     return {c: h for c, h in cmds.items() if c}
 
 
-def print_command_hints(reader):
+def print_command_hints(reader, args=None):
     """Tell the user about the console-only commands the reader accepts."""
     if not reader:
         return
+    new_cmd = getattr(args, "new_cmd", None)
+    if new_cmd in reader.commands:
+        print(f"Type '{new_cmd} [name]' to close this log and start a new one.")
     hints = {themes.handle_theme_command: "'{c} NAME' changes the color theme ('{c}' lists them)"}
     for cmd, handler in reader.commands.items():
         if handler in hints:
@@ -585,6 +653,9 @@ def add_common_args(parser):
                              "themes (default: /theme; \"\" disables)")
     parser.add_argument("--mark-cmd", default="/mark", help="Type this (optionally followed by a label) then Enter to insert a marker in the log; works while interacting (default: /mark)")
     parser.add_argument("--no-markers", dest="markers", action="store_false", help="Disable the marker command")
+    parser.add_argument("--new-cmd", default="/new", metavar="CMD",
+                        help="Type this (optionally followed by a file name) then Enter to close the log and "
+                             "start a new one without disconnecting (default: /new; \"\" disables)")
     parser.add_argument("--filter-only", action="store_true", help="Only log/print lines matching --filter")
     parser.add_argument("--no-timestamps", dest="timestamps", action="store_false", help="Don't prefix lines with a timestamp (text format/console only; CSV always has a timestamp column)")
     parser.add_argument("--date", action="store_true", help="Include the date in every line's timestamp (default: time only; the session banner always records the full start date)")

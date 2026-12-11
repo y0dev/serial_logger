@@ -20,6 +20,7 @@ from log_common import (
     print_command_hints,
     process_and_log,
     run_guarded,
+    start_new_log,
     start_stdin_reader,
     timestamp,
     write_marker,
@@ -46,13 +47,14 @@ def run(args):
     reader = start_stdin_reader(args.interactive, args.eol, mark_cmd,
                                 lambda label: write_marker(writer, label, color),
                                 lambda line: write_sent(writer, line),
-                                commands=console_commands(args))
+                                commands=console_commands(
+                                    args, lambda name: start_new_log(args, "tcp", writer, None, color, name)))
     print(f"{'Resuming' if writer.resumed else 'Logging'} {args.host}:{args.port} to {log_path}")
     if args.interactive:
         print("Interactive mode: type to send to the connection.")
     if reader and mark_cmd:
         print(f"Type '{mark_cmd} [label]' then Enter to insert a marker.")
-    print_command_hints(reader)
+    print_command_hints(reader, args)
     print("Press Ctrl+C to stop.\n")
     write_session_banner(writer, color)
 

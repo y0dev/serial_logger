@@ -745,6 +745,101 @@ class EmptyLogTests(unittest.TestCase):
             self.assertEqual(lc.close_log(w, d), "deleted")
 
 
+class NewLogTests(unittest.TestCase):
+    """/new closes the log and continues in another one."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+
+    def open(self, **over):
+        self.args = args_for(log_dir=self.d, **over)
+        self.w, path = lc.open_log_writer(self.args, "COM5")
+        self.addCleanup(self.w.close)
+        return path
+
+    def feed(self, line, kw=None):
+        with redirect_stdout(io.StringIO()):
+            lc.process_and_log(line, None, False, self.w, False, kw)
+
+    def new(self, name="", kw=None):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(out):
+            lc.start_new_log(self.args, "COM5", self.w, kw, False, name)
+        return out.getvalue()
+
+    def test_lines_split_between_logs(self):
+        first = self.open()
+        self.feed("one")
+        out = self.new("boot test")
+        self.feed("two")
+        self.assertEqual(self.w.path.name, "boot_test.log")
+        self.assertIn(str(self.w.path), out)
+        old, new = first.read_text(encoding="utf-8"), self.w.path.read_text(encoding="utf-8")
+        self.assertTrue("one" in old and "two" not in old)
+        self.assertTrue("two" in new and "one" not in new and "SESSION STARTED" in new)
+
+    def test_same_name_never_reuses_a_log(self):
+        for over in ({}, {"max_mb": 1}, {"overwrite": True}):
+            with self.subTest(over):
+                first = self.open(name="run", **over)
+                self.feed("one")
+                self.new("run")
+                self.assertEqual(self.w.base_path.name, "run_2.log")
+                self.assertIn("one", first.read_text(encoding="utf-8"))
+                self.w.close()
+                first.unlink()
+
+    def test_unnamed_twice_in_a_second(self):
+        paths = [self.open()]
+        for _ in range(3):
+            self.feed("x")
+            self.new()
+            paths.append(self.w.path)
+        self.assertEqual(len(set(paths)), 4)
+
+    def test_empty_old_log_deleted(self):
+        first = self.open()
+        self.assertIn("deleted empty log", self.new())
+        self.assertFalse(first.exists())
+        self.assertTrue(self.w.path.exists())
+
+    def test_name_stays_in_log_folder(self):
+        first = self.open()
+        self.feed("one")
+        self.new("../../fw 1.2.log")
+        self.assertEqual(self.w.path, first.parent / "fw_1.2.log")
+
+    def test_open_failure_keeps_current_log(self):
+        first = self.open()
+        with mock.patch.object(lc, "LogWriter", side_effect=OSError("disk")):
+            self.assertIn("still logging", self.new())
+        self.feed("one")
+        self.assertIn("one", first.read_text(encoding="utf-8"))
+
+    def test_keyword_results_follow_log(self):
+        path = self.open(name="a")
+        kw = KeywordParser(path.parent, {"K": r"K(?P<n>\d)?"}, "a_")
+        self.addCleanup(kw.close)
+        for line in ("K", "K1"):
+            self.feed(line, kw)
+        self.new("b", kw)
+        for line in ("K", "K2"):
+            self.feed(line, kw)
+        got = {p.name: json.loads(p.read_text())["fields"]["n"]
+               for p in (path.parent / "parsed_keyword").iterdir()}
+        self.assertEqual(got, {"a_K.jsonl": "1", "b_K.jsonl": "2"})
+
+    def test_command_reaches_handler_not_device(self):
+        got, wire = [], []
+        cmds = lc.console_commands(args_for(new_cmd="/new"), got.append)
+        r = lc.StdinReader(True, "lf", "/mark", print, commands=cmds)
+        r.set_target(wire.append)
+        with mock.patch.object(lc.sys, "stdin", io.StringIO("/new\n/new x y\n/newer\n")):
+            r.run()
+        self.assertEqual((got, wire), (["", "x y"], [b"/newer\n"]))
+
+
 class ParseLogTests(unittest.TestCase):
     """parse_log.py: keyword parsing over saved files."""
     KW = {"BOOT": r"Boot complete in (?P<ms>\d+) ms|\bBOOT\b"}

@@ -1,6 +1,7 @@
 """Matches log lines against named keyword patterns and extracts their fields."""
 import json
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,6 +67,7 @@ class KeywordParser:
         self.file_prefix = file_prefix
         self.mode = "w" if overwrite else "a"
         self._files = {}  # keyword -> open .jsonl file, kept open for the session
+        self._lock = threading.Lock()  # retarget() runs on the stdin thread
 
     def feed(self, line):
         """Detects a keyword line, then parses the line that follows it.
@@ -96,16 +98,33 @@ class KeywordParser:
         """Appends a parse result to its keyword's JSON Lines file, if enabled."""
         if not self.session_dir:
             return
-        f = self._files.get(result["keyword"])
-        if f is None:
-            self.session_dir.mkdir(parents=True, exist_ok=True)
-            path = self.session_dir / f"{self.file_prefix}{result['keyword']}.jsonl"
-            f = self._files[result["keyword"]] = open(path, self.mode, encoding="utf-8")
-        f.write(json.dumps(result, ensure_ascii=False) + "\n")
-        f.flush()  # keep results on disk if the logger is killed
+        with self._lock:
+            f = self._files.get(result["keyword"])
+            if f is None:
+                self.session_dir.mkdir(parents=True, exist_ok=True)
+                path = self.session_dir / f"{self.file_prefix}{result['keyword']}.jsonl"
+                f = self._files[result["keyword"]] = open(path, self.mode, encoding="utf-8")
+            f.write(json.dumps(result, ensure_ascii=False) + "\n")
+            f.flush()  # keep results on disk if the logger is killed
+
+    def retarget(self, session_dir, file_prefix):
+        """Saves later results under a new log's folder and prefix.
+
+        Does nothing if results aren't being saved.
+        """
+        if not self.session_dir:
+            return
+        with self._lock:
+            self._close_files()
+            self.session_dir = Path(session_dir) / "parsed_keyword"
+            self.file_prefix = file_prefix
 
     def close(self):
         """Closes the result files opened by _save()."""
+        with self._lock:
+            self._close_files()
+
+    def _close_files(self):
         for f in self._files.values():
             f.close()
         self._files.clear()
