@@ -11,7 +11,7 @@ venv/
 logs/
 test_results/
 
-# zip_folder.py output
+# Archives
 *.zip
 
 # VS Code extension build output
